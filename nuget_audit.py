@@ -56,6 +56,7 @@ FLAT = os.environ.get("NUGET_AUDIT_FLAT", "https://api.nuget.org/v3-flatcontaine
 MAX_FILE = 4000000      # bytes per text member; bigger is generated code - reported, not scanned
 MAX_TOTAL = 24000000    # bytes of text per package
 WIN = 8192              # regex window for very long lines
+MAX_HITS = 20           # findings kept per signature per file
 BUILD_DIRS = ("build/", "buildtransitive/", "buildmultitargeting/", "buildcrosstargeting/")
 MSBUILD_EXT = (".props", ".targets", ".proj", ".tasks")
 SCRIPT_EXT = (".ps1", ".psm1", ".sh", ".cmd", ".bat", ".js", ".mjs", ".cjs", ".py", ".csx", ".cs", ".vbs")
@@ -162,7 +163,7 @@ PATTERNS = {
              r"Environment\.GetEnvironmentVariables\s*\(\s*\)",
              r"\b(?:Get-ChildItem|gci|dir|ls)\s+env:(?:\s|\||\)|$)",
              r"\[(?:System\.)?Environment\]::GetEnvironmentVariables\s*\(",
-             r"\bprintenv\b(?!\s+\w)",
+             r"\bprintenv\b(?![ \t]+\w)",
              r"(?:^|[;&|(\s\"'])env\s*(?:\||>)",
              r"\bset\s*>\s*\S",
              r"JSON\.stringify\s*\(\s*process\.env\s*[,)]",
@@ -334,23 +335,49 @@ ESCALATE = {"build-auto", "build-eval", "install"}
 SCORED_CTX = {"build-auto", "build-optin", "build-eval", "install", "uninstall"}
 
 
-def _strip_comments(text, comment_re):
-    return comment_re.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
+def _blank(s):
+    return re.sub(r"[^\n]", " ", s)
 
 
-XML_COMMENT = re.compile(r"<!--.*?-->", re.S)
-PS_COMMENT = re.compile(r"<#.*?#>|(?<![`'\"\w$])#(?!requires)[^\n]*", re.S | re.M)
-CLIKE_COMMENT = re.compile(r"/\*.*?\*/|(?<![:\"'\w])//[^\n]*", re.S | re.M)
+def _strip_block(text, start, end):
+    """Blank out start...end block comments with str.find - linear time (a regex like
+    /\*.*?\*/ rescans to EOF for every unclosed opener in minified JS). An unclosed opener
+    is left alone."""
+    out, i = [], 0
+    while True:
+        a = text.find(start, i)
+        if a < 0:
+            break
+        z = text.find(end, a + len(start))
+        if z < 0:
+            break
+        z += len(end)
+        out.append(text[i:a])
+        out.append(_blank(text[a:z]))
+        i = z
+    out.append(text[i:])
+    return "".join(out)
+
+
+XML_COMMENT = ("<!--", "-->")
+PS_LINE_COMMENT = re.compile(r"(?<![`'\"\w$])#(?!requires)[^\n]*", re.M)
+CLIKE_LINE_COMMENT = re.compile(r"(?<![:\"'\w\\/])//[^\n]*", re.M)
 SH_COMMENT = re.compile(r"(?m)^\s*#(?!!)[^\n]*")
 BAT_COMMENT = re.compile(r"(?mi)^\s*(?:@?rem\b|::)[^\n]*")
+
+
+def _strip_comments(text, comment):
+    if isinstance(comment, tuple):
+        return _strip_block(text, *comment)
+    return comment.sub(lambda m: _blank(m.group(0)), text)
 
 
 def _decomment(text, path):
     p = path.lower()
     if p.endswith((".ps1", ".psm1")):
-        return _strip_comments(text, PS_COMMENT)
+        return _strip_comments(_strip_block(text, "<#", "#>"), PS_LINE_COMMENT)
     if p.endswith((".cs", ".csx", ".js", ".mjs", ".cjs")):
-        return _strip_comments(text, CLIKE_COMMENT)
+        return _strip_comments(_strip_block(text, "/*", "*/"), CLIKE_LINE_COMMENT)
     if p.endswith((".sh", ".py")):
         return _strip_comments(text, SH_COMMENT)
     if p.endswith((".cmd", ".bat")):
@@ -412,40 +439,49 @@ def _active_ids(lower_text):
     return {pid for pid, nd in NEEDLES.items() if any(x in present for x in nd)}
 
 
-def _scan_fragment(code, path, base_line, ctx, local, seen, ci_gated=False):
+AUX_IDS = frozenset(("exfil_host", "reverse_shell", "encoded_exec", "worm_propagation"))
+
+
+def _scan_fragment(code, path, base_line, ctx, local, seen, ci_gated=False, only_ids=None):
     """Regex pass over one fragment. base_line: line of the fragment's first line in its file.
-    Each line (or 8 KB window of a long line) is lower-cased once; a signature only runs on a
-    window that contains one of its literal needles, so cost stays linear and small."""
-    done = set()
-    for i, line in enumerate(code.split("\n")):
-        if not line.strip():
+    Literal needles are located once per fragment; only signatures whose needles occur run,
+    each as one finditer over the fragment (every quantifier is bounded, so this is linear),
+    and offsets map to lines with bisect."""
+    if not code.strip():
+        return
+    ids = _active_ids(code.lower())
+    lines = None
+    for sev, pg, rx in _COMPILED:
+        pid = pg["id"]
+        if (pid in NEEDLES and pid not in ids) or (only_ids is not None and pid not in only_ids):
             continue
-        n = base_line + i
-        ids = _active_ids(line.lower())
-        active = [(sev, pg, rx) for sev, pg, rx in _COMPILED
-                  if pg["id"] not in done and (pg["id"] not in NEEDLES or pg["id"] in ids)]
-        if not active:
+        if (pid, path, 0) in seen:
             continue
-        for w in _windows(line):
-            for sev, pg, rx in active:
-                pid = pg["id"]
-                if pid in done:
-                    continue
-                key = (pid, path, n)
-                if key in seen:
-                    continue
-                m = rx.search(w)
-                if not m:
-                    continue
-                seen.add(key)
-                f = _item(sev.upper(), pid, pg["name"], pg["desc"], path, n, m.group(0), line if len(line) < 400 else w)
-                f["ctx"] = ctx
-                if ci_gated:
-                    f["ci_gated"] = True
-                local.append(f)
-                if pid in LINE_ONCE:
-                    done.add(pid)
-                    seen.add((pid, path, 0))
+        hits = 0
+        for m in rx.finditer(code):
+            if lines is None:
+                lines = _Lines(code)
+            ln = lines.line(m.start())
+            n = base_line + ln - 1
+            key = (pid, path, n)
+            if key in seen:
+                continue
+            seen.add(key)
+            ls = code.rfind("\n", 0, m.start()) + 1
+            le = code.find("\n", m.end())
+            le = len(code) if le < 0 else le
+            ctxt = code[ls:le] if le - ls <= 400 else code[max(ls, m.start() - 150):min(le, m.end() + 150)]
+            f = _item(sev.upper(), pid, pg["name"], pg["desc"], path, n, m.group(0), ctxt)
+            f["ctx"] = ctx
+            if ci_gated:
+                f["ci_gated"] = True
+            local.append(f)
+            hits += 1
+            if pid in LINE_ONCE:
+                seen.add((pid, path, 0))
+                break
+            if hits >= MAX_HITS:
+                break
 
 
 # ---------------------------------------------------------------------------
@@ -811,6 +847,15 @@ def _post(local, path, findings, info, file_text=None):
             f["severity"] = "CRITICAL"
             f["description"] += {"build-auto": " [runs on every build]", "build-eval": " [runs on project load]",
                                  "install": " [runs at package install]"}[c]
+    # install.ps1 / init.ps1 talking to the network: rare in legitimate packages, and the 2023
+    # typosquat route (Visual Studio runs init.ps1 on install and on every solution open)
+    if top_ctx == "install" and has_net and not any(
+            f["severity"] != "INFO" and f.get("ctx") == "install" for f in local):
+        f = _item("MEDIUM", "install_network", "Install-Script Network Access",
+                  "tools/install.ps1 / init.ps1 uses the network (Visual Studio runs it on install)",
+                  path, 0, "", "file-level")
+        f["ctx"] = "install"
+        local.append(f)
     # network at build time without verification
     if top_ctx == "build-auto" and has_net and not any(
             f["id"] in ("dropper", "download_execute", "credential_exfil", "env_exfil") for f in local) and \
@@ -826,7 +871,9 @@ def _post(local, path, findings, info, file_text=None):
 def scan_script(text, path, ctx, findings, info, seen):
     lines_txt = _decomment(text, path)
     local = []
-    _scan_fragment(lines_txt, path, 1, ctx, local, seen)
+    # nothing we can see runs an "aux" file: only payload markers can become findings there,
+    # so only those signatures are run (keeps 30 MB of bundled node_modules / stdlib cheap)
+    _scan_fragment(lines_txt, path, 1, ctx, local, seen, only_ids=AUX_IDS if ctx == "aux" else None)
     _post(local, path, findings, info, file_text=lines_txt)
 
 
